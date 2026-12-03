@@ -12,9 +12,11 @@ import re
 from dataclasses import dataclass, field
 
 ORDER = ("nea0", "nea1", "nea2", "nea3", "nia0", "nia1", "nia2", "nia3")
-DECIMAL = re.compile(r"[0-9]+\Z")
-MAC = re.compile(r"[0-9a-fA-F]{8}\Z")
-PAYLOAD = re.compile(r"[0-9a-f]*\Z")
+NEA_NAMES = ("nea0", "nea1", "nea2", "nea3")
+NIA_NAMES = ("nia0", "nia1", "nia2", "nia3")
+DECIMAL = re.compile(r"(?:0|[1-9][0-9]*)\Z")
+MAC = re.compile(r"[0-9A-F]{8}\Z")
+PAYLOAD = re.compile(r"[0-9a-f]+\Z")
 KEY = re.compile(r"[0-9a-f]{64}\Z")
 
 
@@ -84,9 +86,9 @@ def parse_message(text):
         raise NasError("count is out of range")
     if not MAC.match(mac):
         raise NasError("mac must be eight uppercase hex digits")
-    if nea not in ORDER or not nea.startswith("nea"):
+    if nea not in NEA_NAMES:
         raise NasError("unknown NEA algorithm")
-    if nia not in ORDER or not nia.startswith("nia"):
+    if nia not in NIA_NAMES:
         raise NasError("unknown NIA algorithm")
     offered = tuple(offered_text.split("+"))
     for name in offered:
@@ -94,6 +96,8 @@ def parse_message(text):
             raise NasError("unknown offered algorithm: %s" % name)
     if len(set(offered)) != len(offered):
         raise NasError("offered algorithms must be unique")
+    if tuple(offered) != tuple(sorted(offered, key=ORDER.index)):
+        raise NasError("offered algorithms must follow the canonical order")
     if payload_text == "-":
         payload = b""
     else:
@@ -167,40 +171,49 @@ def new_state():
 
 def compute_mac(count, payload, key):
     """Return the truncated integrity code of one command."""
-    data = payload
+    data = count.to_bytes(4, "big") + payload
     return hmac.new(key, data, hashlib.sha256).hexdigest()[:8].upper()
 
 
 def _classify(state, count, window):
     if state.last is None:
         return "fresh"
-    delta = (count - state.last) & 0xFFFFFFFF
-    if delta == 0:
-        return "replay"
-    if delta < 0x80000000:
+    if count > state.last:
         return "fresh"
-    if (0x100000000 - delta) > window:
-        return "outside"
     if count in state.seen:
         return "replay"
+    if state.last - count >= window:
+        return "outside"
     return "fresh"
 
 
 def _select(message, policy):
-    supported = [
-        name for name in ORDER if name in message.offered and name in policy.support
-    ]
-    neas = [name for name in supported if name.startswith("nea")]
-    nias = [name for name in supported if name.startswith("nia")]
+    if message.chosen_nea not in message.offered:
+        return "chosen NEA was not offered"
+    if message.chosen_nia not in message.offered:
+        return "chosen NIA was not offered"
+    common = set(message.offered) & set(policy.support)
+    neas = [name for name in NEA_NAMES if name in common]
+    nias = [name for name in NIA_NAMES if name in common]
     if not neas or not nias:
         return "no supported algorithm was offered"
+    strongest_nea = neas[-1]
+    strongest_nia = nias[-1]
+    if message.chosen_nea != strongest_nea:
+        return "NEA downgrade: %s is weaker than %s" % (
+            message.chosen_nea,
+            strongest_nea,
+        )
+    if message.chosen_nia != strongest_nia:
+        return "NIA downgrade: %s is weaker than %s" % (
+            message.chosen_nia,
+            strongest_nia,
+        )
     return None
 
 
 def _reject(state, message, reason):
     state.rejected += 1
-    state.seen.add(message.count)
-    state.last = message.count
     return Event(count=message.count, action="reject", reason=reason)
 
 
@@ -216,7 +229,7 @@ def process(state, message, policy):
     if not isinstance(policy, Policy):
         raise NasError("process needs a policy")
     expected = compute_mac(message.count, message.payload, policy.key)
-    if message.payload and not hmac.compare_digest(expected, message.mac):
+    if not hmac.compare_digest(expected, message.mac):
         return _reject(state, message, "integrity check failed")
     problem = _select(message, policy)
     if problem is not None:
@@ -226,9 +239,14 @@ def process(state, message, policy):
         return _reject(state, message, "count was already used")
     if verdict == "outside":
         return _reject(state, message, "count is outside the replay window")
-    if state.last is None or ((message.count - state.last) & 0xFFFFFFFF) < 0x80000000:
+    if state.last is None or message.count > state.last:
         state.last = message.count
     state.seen.add(message.count)
+    state.seen = {
+        value
+        for value in state.seen
+        if state.last - value < policy.window
+    }
     return _accept(state, message, "command accepted")
 
 
@@ -252,7 +270,7 @@ def encode_summary(report):
     """Render the security state as one stable line."""
     last = 0 if report.last is None else report.last
     return "accepted=%d rejected=%d last=%d seen=%d" % (
-        report.accepted, report.rejected, last, report.rejected
+        report.accepted, report.rejected, last, report.seen
     )
 
 
